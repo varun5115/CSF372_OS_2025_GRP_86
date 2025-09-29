@@ -11,7 +11,7 @@ main (int argc, char **argv)
       return 1;
     }
 
-  // Validate first file creation
+ 
   if (!create (argv[1], 0))
     {
       printf ("touch: could not create file %s\n", argv[1]);
