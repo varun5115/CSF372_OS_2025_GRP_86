@@ -10,7 +10,6 @@
 #include "threads/vaddr.h"
 
 /* Maximum size of process stack, in bytes. */
-/* Right now it is 1 megabyte. */
 #define STACK_MAX (1024 * 1024)
 
 /* Destroys a page, which must be in the current process's
@@ -18,20 +17,20 @@
 static void
 destroy_page (struct hash_elem *p_, void *aux UNUSED)
 {
-  struct page *p = hash_entry (p_, struct page, hash_elem);
-  frame_lock (p);
-  if (p->frame)
-    frame_free (p->frame);
-  free (p);
+  struct page *pg = hash_entry (p_, struct page, hash_elem);
+  frame_lock (pg);
+  if (pg->frame != NULL)
+    frame_free (pg->frame);
+  free (pg);
 }
 
 /* Destroys the current process's page table. */
 void
 page_exit (void)
 {
-  struct hash *h = thread_current ()->pages;
-  if (h != NULL)
-    hash_destroy (h, destroy_page);
+  struct hash *tbl = thread_current ()->pages;
+  if (tbl != NULL)
+    hash_destroy (tbl, destroy_page);
 }
 
 /* Returns the page containing the given virtual ADDRESS,
@@ -40,19 +39,26 @@ page_exit (void)
 static struct page *
 page_for_addr (const void *address)
 {
-  // TODO: Round addr down to page boundary with pg_round_down()
-  // TODO: Construct a temporary vm_page with this addr
-  // TODO: Use hash_find to look it up
-  // TODO: Return the found vm_page (or NULL if not found)
+  /* Disallow kernel virtual addresses. */
+  if (address >= PHYS_BASE)
+    return NULL;
 
+  void *base = pg_round_down (address);
 
-   /* -We need to determine if the program is attempting to access the stack.
-         -First, we ensure that the address is not beyond the bounds of the stack space (1 MB in this
-          case).
-         -As long as the user is attempting to acsess an address within 32 bytes (determined by the space
-          needed for a PUSHA command) of the stack pointers, we assume that the address is valid. In that
-          case, we should allocate one more stack page accordingly.
-      */
+  struct page probe;
+  probe.addr = base;
+
+  struct hash_elem *hit = hash_find (thread_current ()->pages, &probe.hash_elem);
+  if (hit != NULL)
+    return hash_entry (hit, struct page, hash_elem);
+
+  /* Potential stack growth case: allow within 32 bytes of user ESP and within STACK_MAX. */
+  void *u_esp = thread_current ()->user_esp;
+  if (u_esp == NULL)
+    return NULL;
+
+  if (address >= (u_esp - 32) && address >= PHYS_BASE - STACK_MAX)
+    return page_allocate (base, false);
 
   return NULL;
 }
@@ -62,31 +68,33 @@ page_for_addr (const void *address)
 static bool
 do_page_in (struct page *p)
 {
-  /* Get a frame for the page. */
+  /* Acquire a frame. */
   p->frame = frame_alloc_and_lock (p);
   if (p->frame == NULL)
     return false;
 
-  /* Copy data into the frame. */
+  /* Populate frame contents. */
   if (p->sector != (block_sector_t) -1)
     {
-      /* Get data from swap. */
+      /* From swap. */
       swap_in (p);
     }
   else if (p->file != NULL)
     {
-      /* Get data from file. */
-      off_t read_bytes = file_read_at (p->file, p->frame->base,
-                                        p->file_bytes, p->file_offset);
-      off_t zero_bytes = PGSIZE - read_bytes;
-      memset (p->frame->base + read_bytes, 0, zero_bytes);
-      if (read_bytes != p->file_bytes)
-        printf ("bytes read (%"PROTd") != bytes requested (%"PROTd")\n",
-                read_bytes, p->file_bytes);
+      /* From file. */
+      size_t need = p->file_bytes;
+      if (need > PGSIZE)
+        need = PGSIZE;
+
+      off_t got = file_read_at (p->file, p->frame->base, need, p->file_offset);
+      off_t pad = PGSIZE - got;
+      memset (p->frame->base + got, 0, pad);
+      if (got != (off_t) need)
+        printf ("bytes read (%"PROTd") != bytes requested (%zu)\n", got, (size_t) need);
     }
   else
     {
-      /* Provide all-zero page. */
+      /* Zero page. */
       memset (p->frame->base, 0, PGSIZE);
     }
 
@@ -98,14 +106,11 @@ do_page_in (struct page *p)
 bool
 page_in (void *fault_addr)
 {
-  struct page *p;
-  bool success;
-
-  /* Can't handle page faults without a hash table. */
+  /* Require a page table. */
   if (thread_current ()->pages == NULL)
     return false;
 
-  p = page_for_addr (fault_addr);
+  struct page *p = page_for_addr (fault_addr);
   if (p == NULL)
     return false;
 
@@ -117,14 +122,14 @@ page_in (void *fault_addr)
     }
   ASSERT (lock_held_by_current_thread (&p->frame->lock));
 
-  /* Install frame into page table. */
-  success = pagedir_set_page (thread_current ()->pagedir, p->addr,
+  /* Map frame to user page table. */
+  bool ok = pagedir_set_page (thread_current ()->pagedir, p->addr,
                               p->frame->base, !p->read_only);
 
-  /* Release frame. */
+  /* Release frame lock. */
   frame_unlock (p->frame);
 
-  return success;
+  return ok;
 }
 
 /* Evicts page P.
@@ -133,58 +138,46 @@ page_in (void *fault_addr)
 bool
 page_out (struct page *p)
 {
-  bool dirty;
-  bool ok = false;
-
   ASSERT (p->frame != NULL);
   ASSERT (lock_held_by_current_thread (&p->frame->lock));
 
-  /* Mark page not present in page table, forcing accesses by the
-     process to fault.  This must happen before checking the
-     dirty bit, to prevent a race with the process dirtying the
-     page. */
-  pagedir_clear_page(p->thread->pagedir, (void *) p->addr);
+  /* Clear PTE first to avoid race with dirtying. */
+  pagedir_clear_page (p->thread->pagedir, (void *) p->addr);
 
-  /* Has the frame been modified? */
-  /* If the frame has been modified, set 'dirty' to true. */
-  dirty = pagedir_is_dirty (p->thread->pagedir, (const void *) p->addr);
+  /* Check if page was modified. */
+  bool dirty = pagedir_is_dirty (p->thread->pagedir, (const void *) p->addr);
 
-  /* If the frame is not dirty (and file != NULL), we have sucsessfully evicted the page. */
-  if(!dirty)
-  {
+  bool ok = false;
+  if (!dirty)
     ok = true;
-  }
-  
-  /* If the file is null, we definitely don't want to write the frame to disk. We must swap out the
-     frame and save whether or not the swap was successful. This could overwrite the previous value of
-     'ok'. */
-  if (p->file == NULL)
-  {
-    ok = swap_out(p);
-  }
-  /* Otherwise, a file exists for this page. If file contents have been modified, then they must be
-     be written back to the file system on disk, or swapped out. This is determined by the private
-     variable associated with the page. */
-  else
-  {
-    if (dirty)
-    {
-      if(p->private)
-      {
-        ok = swap_out(p);
-      }
-      else
-      {
-        ok = file_write_at(p->file, (const void *) p->frame->base, p->file_bytes, p->file_offset);
-      }
-    }
-  }
 
-  /* Nullify the frame held by the page. */
-  if(ok)
-  {
+  if (p->file == NULL)
+    {
+      /* Anonymous: swap out regardless of dirtiness status tracked in PTE. */
+      ok = swap_out (p);
+    }
+  else
+    {
+      if (dirty)
+        {
+          if (p->private || p->file_bytes == 0)
+            {
+              ok = swap_out (p);
+            }
+          else
+            {
+              off_t wrote = file_write_at (p->file,
+                                           (const void *) p->frame->base,
+                                           p->file_bytes,
+                                           p->file_offset);
+              ok = (wrote == (off_t) p->file_bytes);
+            }
+        }
+    }
+
+  if (ok)
     p->frame = NULL;
-  }
+
   return ok;
 }
 
@@ -194,15 +187,13 @@ page_out (struct page *p)
 bool
 page_accessed_recently (struct page *p)
 {
-  bool was_accessed;
-
   ASSERT (p->frame != NULL);
   ASSERT (lock_held_by_current_thread (&p->frame->lock));
 
-  was_accessed = pagedir_is_accessed (p->thread->pagedir, p->addr);
-  if (was_accessed)
+  bool touched = pagedir_is_accessed (p->thread->pagedir, p->addr);
+  if (touched)
     pagedir_set_accessed (p->thread->pagedir, p->addr, false);
-  return was_accessed;
+  return touched;
 }
 
 /* Adds a mapping for user virtual address VADDR to the page hash
@@ -211,7 +202,28 @@ page_accessed_recently (struct page *p)
 struct page *
 page_allocate (void *vaddr, bool read_only)
 {
+  struct page *p = malloc (sizeof *p);
+  if (p == NULL)
+    return NULL;
 
+  p->addr = pg_round_down (vaddr);
+  p->read_only = read_only;
+  p->thread = thread_current ();
+  p->frame = NULL;
+  p->sector = (block_sector_t) -1;
+  p->private = !read_only;
+  p->file = NULL;
+  p->file_offset = 0;
+  p->file_bytes = 0;
+
+  struct hash_elem *prior = hash_insert (thread_current ()->pages, &p->hash_elem);
+  if (prior != NULL)
+    {
+      free (p);
+      return NULL;
+    }
+
+  return p;
 }
 
 /* Evicts the page containing address VADDR
@@ -219,12 +231,16 @@ page_allocate (void *vaddr, bool read_only)
 void
 page_deallocate (void *vaddr)
 {
-  /* Deallocate (remove) the page for given address.
-   TODO: Implement this function.
-   - Round addr down
-   - Lookup page with page_for_address()
-   - If found, remove from hash (inside lock) and free()
-*/
+  struct page *p = page_for_addr (vaddr);
+  if (p == NULL)
+    return;
+
+  frame_lock (p);
+  if (p->frame != NULL)
+    frame_free (p->frame);
+
+  hash_delete (thread_current ()->pages, &p->hash_elem);
+  free (p);
 }
 
 /* Returns a hash value for the page that E refers to. */
@@ -242,7 +258,6 @@ page_less (const struct hash_elem *a_, const struct hash_elem *b_,
 {
   const struct page *a = hash_entry (a_, struct page, hash_elem);
   const struct page *b = hash_entry (b_, struct page, hash_elem);
-
   return a->addr < b->addr;
 }
 
@@ -259,11 +274,12 @@ page_lock (const void *addr, bool will_write)
 
   frame_lock (p);
   if (p->frame == NULL)
-    return (do_page_in (p)
-            && pagedir_set_page (thread_current ()->pagedir, p->addr,
-                                 p->frame->base, !p->read_only));
-  else
-    return true;
+    {
+      return do_page_in (p)
+          && pagedir_set_page (thread_current ()->pagedir, p->addr,
+                               p->frame->base, !p->read_only);
+    }
+  return true;
 }
 
 /* Unlocks a page locked with page_lock(). */

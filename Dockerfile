@@ -16,7 +16,7 @@ RUN mkdir -p $SWD
 RUN cd $PINTOS_ROOT && src/misc/toolchain-build.sh $SWD
 
 # install qemu
-RUN apt-get update && apt-get install -y qemu
+RUN apt-get update && apt-get install -y --fix-missing qemu
 
 # build Bochs from source
 RUN apt-get install -y libx11-dev libxrandr-dev
