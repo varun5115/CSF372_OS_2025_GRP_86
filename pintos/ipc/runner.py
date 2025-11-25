@@ -40,7 +40,9 @@ def cleanup_output_files():
 def compile_programs():
     """Compile server.c and client.c using make"""
     print("Compiling programs using make...")
-    result = subprocess.run(['make'], capture_output=True, text=True)
+    # Python 3.6 compatible version
+    result = subprocess.run(['make'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+
 
     if result.returncode != 0:
         print(f"Compilation failed:\n{result.stderr}")
@@ -114,7 +116,7 @@ def run_test(test_config, pipe_output=False):
     server_process = subprocess.Popen(['./build/server'],
                                      stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT,
-                                     text=True,
+                                     universal_newlines=True,
                                      bufsize=1)
     
     # Give server time to initialize
@@ -128,7 +130,7 @@ def run_test(test_config, pipe_output=False):
         client_proc = subprocess.Popen(['./build/client', str(i)],
                                       stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT,
-                                      text=True,
+                                      universal_newlines=True,
                                       bufsize=1)
         client_processes.append(client_proc)
         time.sleep(0.2)  # Small delay between client starts
